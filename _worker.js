@@ -14,10 +14,10 @@
  * 环境绑定
  *   ADMIN            必需，管理员密码明文（一切鉴权的根基）
  *   KV               必需，KV 命名空间
- *   ADMIN_RAW_BASE   可选，管理页静态资源源地址
+ *   ASSETS           必需，Workers Static Assets 绑定（管理页随部署版本一起发布）
  *
  * 路由
- *   GET  /                    登录页（反代 raw，失败回退内置页）
+ *   GET  /                    登录页（部署包内静态资源，失败回退内置页）
  *   POST /api/login           登录
  *   POST /api/logout          退出
  *   GET  /api/status          面板状态（自动创建订阅 token）
@@ -27,27 +27,18 @@
  *   GET  /api/keys            导出完整凭证（含私钥，仅管理员）
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节）
- *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：实时拉取 admin/ips.json 后
+ *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：按内置端点配置
  *                             输出 JSON `{"ok":true,"AmneziaWG":n,"MASQUE_H2":n,"MASQUE_H3":n,"total":n}`（详见 handleStats）
  *   GET  /admin               301 -> /admin/
- *   GET  /admin/*             反代管理页静态资源
+ *   GET  /admin/*             鉴权后返回部署包内的管理页静态资源
  * ========================================================================== */
 
 /* ------------------------------ 1. 常量 ------------------------------ */
 
-const DEFAULT_RAW_BASE =
-    "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin";
-
-// 注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
-// 每次注册 API 调用都会先随机打乱这些入口的顺序（见 regProxyOrder），
-// 第一个入口失败就换另一个，起到分流与容错的作用。
-// 注意：这里是内部实现细节，不得出现在响应文案、注释或文档里。
-const REG_PROXIES = [
-    "https://api-cloudflareclient-com.cmliussss.net",
-    "https://api-cloudflareclient-com.cmliussss.com",
-    "https://g-api-cloudflareclient-com.090227.xyz",
-    "https://f-api-cloudflareclient-com.090227.xyz",
-];
+// WARP 注册只直连 Cloudflare 官方 API，不经过任何第三方代理。
+// 直连失败时明确报错，绝不静默回退到作者或其它第三方的注册入口，
+// 避免 deviceId / 设备 token 暴露给中间方。
+const REG_BASE = "https://api.cloudflareclient.com";
 
 // 注册端点降级链：path 与 ver（CF-Client-Version）必须严格对应，否则直接被拒。
 // 每个注册入口内部按此顺序依次尝试，一个入口的全部版本都失败后才换下一个入口。
@@ -194,11 +185,6 @@ function text(body, status = 200) {
 /** 订阅类 404：不返回任何提示，避免暴露凭证状态。 */
 function subNotFound() {
     return new Response("Not Found", { status: 404, headers: TEXT_HEADERS });
-}
-
-function rawBase(env) {
-    const v = env && typeof env.ADMIN_RAW_BASE === "string" ? env.ADMIN_RAW_BASE.trim() : "";
-    return (v || DEFAULT_RAW_BASE).replace(/\/+$/, "");
 }
 
 /** 常数时间字符串比较：逐字符异或累加，不提前返回。 */
@@ -510,26 +496,9 @@ function isRateLimited(status, bodyText) {
 }
 
 /**
- * 打乱注册入口的尝试顺序（Fisher-Yates，随机源用 crypto.getRandomValues）。
- * 每次注册 API 调用前都调用一次，避免请求总是先落在同一个入口上。
- * @returns {string[]} 入口 base 地址数组（新数组，不改动 REG_PROXIES）
- */
-function regProxyOrder() {
-    const out = REG_PROXIES.slice();
-    const rand = crypto.getRandomValues(new Uint32Array(out.length));
-    for (let i = out.length - 1; i > 0; i--) {
-        const j = rand[i] % (i + 1);
-        const t = out[i];
-        out[i] = out[j];
-        out[j] = t;
-    }
-    return out;
-}
-
-/**
- * 完成一次 WARP API 调用（fetch 直连注册入口）。
- * 尝试顺序：先随机打乱入口顺序 -> 入口内按 REG_ENDPOINTS 版本降级链依次尝试
- * -> 一个入口全部失败后换另一个入口 -> 全部失败则抛 RegError。
+ * 完成一次 WARP API 调用（fetch 直连 Cloudflare 官方注册 API）。
+ * 尝试顺序：只用 REG_BASE 一个官方入口，入口内按 REG_ENDPOINTS 版本降级链依次尝试，
+ * 全部失败则抛 RegError；不回退到任何第三方代理。
  *
  * 失败时只抛出中性文案（不含入口地址 / 路径 / 上游响应），
  * 具体失败明细仅用于内部判定「是否限流」，不写响应、不落日志。
@@ -541,7 +510,7 @@ function regProxyOrder() {
  * @returns {Promise<object>} 上游 JSON
  */
 async function regCall(path, method, body, token, stats) {
-    const entries = regProxyOrder();
+    const entries = [REG_BASE];
     let attempts = 0;          // 总尝试次数（仅计数，不保留任何尝试明细）
     let rateLimited = false;   // 是否出现过限流响应（决定上层 HTTP 状态码）
 
@@ -566,7 +535,7 @@ async function regCall(path, method, body, token, stats) {
                 });
                 bodyText = await res.text();
             } catch {
-                // 网络异常通常与版本端点无关：整个入口不可用，直接换下一个入口
+                // 网络异常通常与版本端点无关：官方入口不可用时直接结束，不走第三方代理
                 break;
             }
 
@@ -606,11 +575,15 @@ async function regCall(path, method, body, token, stats) {
 async function registerWireguard(stats) {
     const kp = newWgKeyPair();
     const j = await regCall("/reg", "POST", 第一步请求体(kp.publicKey), null, stats);
+    const returnedServerPublicKey = j.config && j.config.peers && j.config.peers[0]
+        && j.config.peers[0].public_key;
+    if (returnedServerPublicKey && returnedServerPublicKey !== WG_SERVER_PUBLIC_KEY) {
+        throw new RegError("PEER_KEY_MISMATCH", "注册响应中的 WireGuard 服务端公钥与固定值不一致，已拒绝保存凭证");
+    }
     const dev = {
         privateKey: kp.privateKey,
         publicKey: kp.publicKey,
-        serverPublicKey: (j.config && j.config.peers && j.config.peers[0] && j.config.peers[0].public_key)
-            || WG_SERVER_PUBLIC_KEY,
+        serverPublicKey: WG_SERVER_PUBLIC_KEY,
         addressV4: (j.config && j.config.interface && j.config.interface.addresses
             && j.config.interface.addresses.v4) || "172.16.0.2",
         addressV6: (j.config && j.config.interface && j.config.interface.addresses
@@ -645,10 +618,14 @@ async function registerMasque(stats) {
     const peer = (j2.config && j2.config.peers && j2.config.peers[0]) || {};
     const ep = peer.endpoint || {};
     const host = String(ep.v4 || "").split(":")[0] || "162.159.198.2";
+    const returnedEdgePublicKey = pemToB64Der(peer.public_key);
+    if (returnedEdgePublicKey && returnedEdgePublicKey !== EDGE_PUBLIC_KEY_FALLBACK) {
+        throw new RegError("PEER_KEY_MISMATCH", "注册响应中的 MASQUE 边缘公钥与固定值不一致，已拒绝保存凭证");
+    }
 
     return {
         privateKey: kp.sec1B64,
-        publicKey: pemToB64Der(peer.public_key) || EDGE_PUBLIC_KEY_FALLBACK,
+        publicKey: EDGE_PUBLIC_KEY_FALLBACK,
         serverV4: host,
         ports: ep.ports || [443],
         addressV4: (j2.config && j2.config.interface && j2.config.interface.addresses
@@ -937,18 +914,10 @@ const IPV4_PREFIX_MAX = 32;
 /** 32 位无符号整数空间大小（2^32），用于拒绝采样换算。 */
 const UINT32_SPACE = 4294967296;
 
-/* ---- 在线端点配置（admin/ips.json，与 CFG.endpoints 同结构） ---- */
-
-/**
- * 上游端点配置文件名：生成订阅时实时拉取 `${rawBase(env)}/ips.json`，
- * 与 `CFG.endpoints` 同结构（`{"AmneziaWG":{"ips":[...],"ports":[...]},"MASQUE":{...}}`）。
- * 拉取失败 / 结构非法一律回退内置 `CFG.endpoints`，不影响订阅生成。
+/* ---- 端点配置固定内置 ----
+ * 节点端点只使用上方 CFG.endpoints，随代码版本一起部署和审查；
+ * 生成订阅时不从上游仓库或任何远程地址拉取 ips.json。
  */
-const IPS_JSON_FILE = "ips.json";
-/** 拉取上游端点配置的超时（毫秒），超时按失败处理（回退内置配置）。 */
-const IPS_JSON_TIMEOUT_MS = 3000;
-/** 上游端点配置 key 的合法形态：字母/数字开头，只含字母数字与 `_` `-`（挡住 `__proto__` 这类键）。 */
-const IPS_JSON_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 // mihomo 订阅模板：直接编辑下方 YAML 即可
 //（__PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__
@@ -961,8 +930,7 @@ const MIHOMO_TEMPLATE = `
 #   本文件是「模板」，不是可直接使用的成品配置。生成器（_worker.js）读取本文件，
 #   完成占位符替换后输出最终订阅 YAML。分区顺序 = 最终输出字段顺序，请勿随意重排。
 #
-# 节点与分组约定（内置端点来自 _worker.js 的 CFG.endpoints；生成订阅时可由 ADMIN_RAW_BASE 的
-#   ips.json 同名协议块实时覆盖，拉取失败 / 结构非法一律回退内置 CFG.endpoints）：
+# 节点与分组约定（端点固定来自 _worker.js 的 CFG.endpoints，生成订阅时不拉取远程配置）：
 #   端点按协议区分 IP 与端口并交叉展开（IP 外层、端口内层；ips 里自带合法端口的条目
 #   只生成 1 个该端口节点、不与 ports 交叉），序号按协议各自从 1 递增
 #   节点名格式：协议-序号（不含端点，端点见各节点 server/port 字段）
@@ -1360,79 +1328,13 @@ function isPlainObject(value) {
 }
 
 /**
- * 从上游 ips.json 的解析结果里挑出合法端点配置块（「一个有效块都没有」返回 null）。
- *
- * 合法条件（逐 key 判定）：key 形态合法（`IPS_JSON_KEY_RE`）、配置块是普通对象、
- * `ips` 是非空数组、`ports` 是非空数组。合法的块复制成 `{ips:[...], ports:[...]}`
- * 进入结果集；非法的块整体跳过（该 key 保留内置回退）。
- *
- * @param {unknown} data `await res.json()` 的解析结果
- * @returns {Record<string, {ips: unknown[], ports: unknown[]}>|null} 合法配置块集合，无有效块时 null
+ * 返回部署包内固定的端点配置。
+ * 不访问网络、不接受远程覆盖；修改端点必须改代码、审查并重新部署。
+ * @returns {Promise<object>} CFG.endpoints 的浅拷贝
  */
-function pickRemoteEndpoints(data) {
-    if (!isPlainObject(data)) return null;
-    const picked = {};
-    let count = 0;
-    for (const key of Object.keys(data)) {
-        if (!IPS_JSON_KEY_RE.test(key)) continue;
-        const block = data[key];
-        if (!isPlainObject(block)) continue;
-        if (!Array.isArray(block.ips) || block.ips.length === 0) continue;
-        if (!Array.isArray(block.ports) || block.ports.length === 0) continue;
-        picked[key] = { ips: block.ips.slice(), ports: block.ports.slice() };
-        count += 1;
-    }
-    return count ? picked : null;
-}
-
-/**
- * 实时拉取上游端点配置 `${rawBase(env)}/ips.json`（3 秒超时，仅 2xx 视为成功）。
- *
- * 任何失败（网络异常 / 超时 / 非 2xx / 响应不是 JSON / 结构非法）都返回 null，
- * 绝不抛错：调用方按「没有远程配置」回退内置 `CFG.endpoints`。
- *
- * 上游请求不设置固定的 User-Agent：只有调用方传来非空 `ua`（访问者请求的 User-Agent）时
- * 才原样透传该头，`ua` 为空串时不设置 `User-Agent`（不伪造、不落回固定 UA）。
- * @param {object} env Worker 环境（ADMIN_RAW_BASE 可选）
- * @param {string} [ua] 访问者请求的 User-Agent（原样透传；空串表示不设置上游 UA 头）
- * @returns {Promise<Record<string, {ips: unknown[], ports: unknown[]}>|null>} 合法远程配置块，或 null
- */
-async function fetchRemoteEndpoints(env, ua = "") {
-    const headers = {};
-    if (typeof ua === "string" && ua) headers["User-Agent"] = ua;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-        try { controller.abort(); } catch { /* 忽略 */ }
-    }, IPS_JSON_TIMEOUT_MS);
-    try {
-        const res = await fetch(`${rawBase(env)}/${IPS_JSON_FILE}`, {
-            method: "GET",
-            headers,
-            signal: controller.signal,
-        });
-        if (!res || !res.ok) return null;
-        const data = await res.json();
-        return pickRemoteEndpoints(data);
-    } catch {
-        return null;
-    } finally {
-        clearTimeout(timer);
-    }
-}
-
-/**
- * 解析本次请求实际使用的端点配置：内置 `CFG.endpoints` 打底，上游 ips.json 的同名 key 覆盖。
- *
- * 浅合并语义：远程合法的 key 覆盖内置同名 key，远程缺失 / 非法的 key 保留内置回退。
- * 返回新对象（不修改全局 `CFG.endpoints`），避免并发请求互相污染。
- * @param {object} env Worker 环境
- * @param {string} [ua] 访问者请求的 User-Agent（原样透传给上游；空串则上游请求不设置 UA 头）
- * @returns {Promise<object>} 本次请求使用的端点配置（永不为 null）
- */
-async function resolveEndpoints(env, ua = "") {
+async function resolveEndpoints() {
     const base = isPlainObject(CFG.endpoints) ? CFG.endpoints : {};
-    const remote = await fetchRemoteEndpoints(env, ua);
-    return { ...base, ...(remote || {}) };
+    return { ...base };
 }
 
 /**
@@ -1867,7 +1769,7 @@ function renderProxy(protocol, wg, masque, endpoint, name) {
  * 生成全部节点（按端点配置展开：默认 IP 外层、端口内层；自带合法端口的 ips 条目只出 1 个节点）与平铺的节点名列表。
  *
  * 端点配置默认取内置 CFG.endpoints，也可由调用方传入在线解析的 endpoints 参数
- * （内置 + 远程 ips.json 合并结果）。
+ * （部署包内固定配置）。
  * 节点总数与分协议数量取决于本次生效的端点配置，不在注释里硬编码。
  * 命名约定：`协议-序号`（序号按协议各自从 1 递增，节点名不含端点，端点见各节点 server/port），
  * 例：AmneziaWG-1 / MASQUE_H2-1 / MASQUE_H3-1。
@@ -2793,31 +2695,37 @@ const MIME = {
     map: "application/json; charset=utf-8",
 };
 
-async function serveAdminAsset(env, url) {
-    const base = rawBase(env);
+async function serveAdminAsset(env, url, request) {
     let file = url.pathname.slice("/admin/".length);
     if (file === "" || file.endsWith("/")) file += "index.html";
     if (file.includes("..")) return text("路径非法", 403);
+    if (!env || !env.ASSETS || typeof env.ASSETS.fetch !== "function") {
+        return text("未绑定静态资源 ASSETS", 503);
+    }
 
+    const assetUrl = new URL(url.origin + "/admin/" + file);
     let upstream;
     try {
-        upstream = await fetch(`${base}/${file}`, { cf: { cacheEverything: true, cacheTtl: 300 } });
+        upstream = await env.ASSETS.fetch(new Request(assetUrl, {
+            method: request && request.method ? request.method : "GET",
+            headers: request ? request.headers : undefined,
+        }));
     } catch (e) {
-        return text(`上游请求失败：${errText(e)}`, 502);
+        return text(`静态资源读取失败：${errText(e)}`, 502);
     }
-    if (!upstream.ok) return text(`上游返回 ${upstream.status}`, upstream.status);
+    if (!upstream.ok) return text(`静态资源返回 ${upstream.status}`, upstream.status);
 
     const ext = file.split(".").pop().toLowerCase();
-    // 构造全新响应头：天然丢掉 raw 的 CSP / X-Content-Type-Options / X-Frame-Options /
-    // Content-Encoding / Content-Length，也不需要 ACAO（同源使用）。
-    const headers = new Headers();
-    headers.set("content-type", MIME[ext] || "application/octet-stream");
-    headers.set("cache-control", "public, max-age=300, must-revalidate");
+    const headers = new Headers(upstream.headers);
+    headers.set("content-type", MIME[ext] || headers.get("content-type") || "application/octet-stream");
+    // 面板资源在鉴权后返回，不允许共享缓存保存。
+    headers.set("cache-control", "private, max-age=300, must-revalidate");
+    headers.set("x-content-type-options", "nosniff");
     return new Response(upstream.body, { status: 200, headers });
 }
 
 /* ============================================================================
- * 10. 登录页（反代失败时回退内置页）
+ * 10. 登录页（静态资源失败时回退内置页）
  * ========================================================================== */
 
 function fallbackLoginHtml() {
@@ -3219,7 +3127,8 @@ async function handleStatus(env, url, host, ua) {
         initialized: !!(wg && masque),
         kv: !!(env && env.KV),
         admin: !!(env && env.ADMIN),
-        rawBase: rawBase(env),
+        assetSource: "bundled-static-assets",
+        registration: "direct-cloudflare",
         subTokenMasked: masked,
         subUrlMasked: `${url.origin}/sub?token=${masked}`,
         wg: wgSummary(wg),
@@ -3276,17 +3185,16 @@ async function handleSub(env, url, ua) {
     let body = "";
     try {
         if (shadowrocket) {
-            // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存），
-            // 但同样实时拉一次 admin/ips.json 决定节点端点
-            const endpoints = await resolveEndpoints(env, ua);
+            // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存）
+            const endpoints = await resolveEndpoints();
             body = 生成Shadowrocket订阅(wg, masque, endpoints);
         } else {
             // YAML 订阅：并行取 VPN Gate 落地节点池与在线端点配置。
             // 两者都永不抛错：loadVPNGatePool 失败 / 空结果时落地节点数组为空（「🏠 落地选择」只剩
-            // ["🚀 节点选择"]）；resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
+            // ["🚀 节点选择"]）。端点固定内置，订阅照常 200。
             const [vpnGateNodes, endpoints] = await Promise.all([
                 loadVPNGatePool(env),
-                resolveEndpoints(env, ua),
+                resolveEndpoints(),
             ]);
             body = 生成完整配置(wg, masque, vpnGateNodes, endpoints);
         }
@@ -3312,8 +3220,7 @@ async function handleSub(env, url, ua) {
 /**
  * 公开统计接口（`/stats`，别名 `/api/stats`）：免鉴权、不读 KV、不写 KV。
  *
- * 实时解析本次请求的端点配置（内置 `CFG.endpoints` + 在线 `admin/ips.json` 合并，
- * 与 `/sub` 生成订阅时用的是同一套解析），输出 JSON：
+ * 按部署包内固定的 `CFG.endpoints` 统计节点数（与 `/sub` 生成订阅时用的是同一套配置），输出 JSON：
  *   `{"ok":true,"AmneziaWG":42,"MASQUE_H2":28,"MASQUE_H3":28,"total":98}`
  * 字段名即协议原名（AmneziaWG / MASQUE_H2 / MASQUE_H3）为各协议节点数，`total` 为三者之和；
  * `application/json; charset=utf-8` + `Cache-Control: no-store`。
@@ -3324,7 +3231,7 @@ async function handleSub(env, url, ua) {
  * @returns {Promise<Response>} 统计响应（JSON；HEAD 无正文）
  */
 async function handleStats(env, method = "GET", ua = "") {
-    const endpoints = await resolveEndpoints(env, ua);
+    const endpoints = await resolveEndpoints();
     const stats = 统计节点数(endpoints);
     if (method === "HEAD") return new Response(null, { status: 200, headers: JSON_HEADERS });
     return json(stats);
@@ -3363,19 +3270,19 @@ export default {
                 if (env && env.ADMIN && requireAuth(request, env, host, ua)) {
                     return new Response(null, { status: 302, headers: LOGIN_REDIRECT_HEADERS });
                 }
-                const base = rawBase(env);
-                // 登录页本身一律 no-store（与内置回退页一致）：该 URL 的响应取决于请求方的会话状态，
-                // 一旦被浏览器缓存，60 秒内会绕过上面的 Cookie 校验，又看到登录页。
                 try {
-                    const r = await fetch(`${base}/login.html`, { cf: { cacheEverything: true, cacheTtl: 300 } });
-                    if (r.ok) {
-                        const body = await r.text();
-                        return new Response(method === "HEAD" ? null : body, {
-                            status: 200,
-                            headers: HTML_HEADERS,
-                        });
+                    if (env && env.ASSETS && typeof env.ASSETS.fetch === "function") {
+                        const assetUrl = new URL(url.origin + "/admin/login.html");
+                        const r = await env.ASSETS.fetch(new Request(assetUrl, { method: "GET" }));
+                        if (r.ok) {
+                            const body = await r.text();
+                            return new Response(method === "HEAD" ? null : body, {
+                                status: 200,
+                                headers: HTML_HEADERS,
+                            });
+                        }
                     }
-                } catch { /* 上游不可达 -> 用内置页 */ }
+                } catch { /* 静态资源不可达 -> 用内置页 */ }
                 const fallback = fallbackLoginHtml();
                 return new Response(method === "HEAD" ? null : fallback, { status: 200, headers: HTML_HEADERS });
             }
@@ -3393,7 +3300,7 @@ export default {
                 if (pathname === "/admin") {
                     return new Response(null, { status: 301, headers: { location: "/admin/" } });
                 }
-                return await serveAdminAsset(env, url);
+                return await serveAdminAsset(env, url, request);
             }
 
             /* ---- /api 前缀 ---- */

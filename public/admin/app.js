@@ -599,7 +599,8 @@
 
         if (!quiet) {
             log("状态已刷新：initialized=" + (state.status.initialized ? "true" : "false")
-                + "，rawBase=" + (state.status.rawBase || "-"), "info");
+                + "，资源=" + (state.status.assetSource || "-")
+                + "，注册=" + (state.status.registration || "-"), "info");
         }
         return state.status;
     }

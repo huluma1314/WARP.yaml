@@ -30,7 +30,7 @@
 
 name = "warp-yaml"
 main = "_worker.js"
-compatibility_date = "2024-11-06"
+compatibility_date = "2025-04-01"
 workers_dev = true
 keep_vars = true
 
@@ -51,3 +51,12 @@ compatibility_flags = []
 [[kv_namespaces]]
 binding = "KV"
 id = "15f3c0419430447fa2d409526552c50a"    # warp-yaml-KV（作者账号的命名空间，一键部署时会被自动改写）
+
+# ---------------------------------------------------------------------------
+# 管理页静态资源：随 Worker 一起部署，不从 GitHub main 或任何远程地址实时加载。
+# run_worker_first 确保 /admin/* 先经过 Worker 鉴权，再由 ASSETS 返回文件。
+# ---------------------------------------------------------------------------
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true

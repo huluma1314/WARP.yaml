@@ -2,6 +2,13 @@
 
 把 Cloudflare WARP 变成一条能直接粘进 **Mihomo / Clash Meta** 的订阅链接。
 
+> **加固版说明（fork）**：本分支基于上游提交 `8a50289740eeac527b359b43791f9844b52cc03f`。
+> WARP 注册只直连 `api.cloudflareclient.com`，不走第三方代理；管理页随 Worker 静态资源一起部署，
+> 不从 GitHub `main` 实时加载；节点端点固定内置，不拉取远程 `ips.json`；WireGuard 与 MASQUE
+> 服务端公钥做固定校验。详见 [HARDENING.md](./HARDENING.md)。部署时请使用本 fork 的仓库地址，
+> 不要使用上游一键部署按钮，否则装到的仍是未加固版本。
+
+
 ![登录页面](./img/1.png)
 ![后台页面](./img/2.png)
 
@@ -9,7 +16,8 @@
 
 ### 🚀 一键部署
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/CMToolbox/WARP.yaml)
+<!-- 加固版：把下面链接中的仓库地址换成本 fork 的地址后再使用一键部署。 -->
+`https://deploy.workers.cloudflare.com/?url=https://github.com/huluma1314/WARP.yaml`
 
 1. 设置变量并绑定 KV 命名空间：
   - 变量名称填写**ADMIN**，值则为你的管理员密码，后点击 `保存`即可。
@@ -99,9 +107,8 @@
 
 - **提示「注册服务暂时不可用，请稍后重试」**：上游注册服务偶发不可用或被限流（`error code: 1015`），
   等一会儿再点一次即可；面板里会显示本次已尝试的次数，方便判断是否真的发出过请求。
-- **只能看到登录框、样式全没了**：管理面板的页面/样式/脚本是从 `ADMIN_RAW_BASE` 反代下来的，
-  raw 拉不到时就只剩内置的精简登录页（依然能登录，接口可用 curl 调）。确认仓库是公开的，
-  或把 `ADMIN_RAW_BASE` 改成你自己的仓库地址。
+- **只能看到登录框、样式全没了**：检查 Worker 是否绑定了 `ASSETS` 静态资源；加固版面板随部署包发布，
+  不再从 GitHub 实时反代。静态资源不可用时只剩内置精简登录页。
 - **登录一直 401 / 429**：401 是密码错，429 是失败太多被限流 10 分钟。
 - **订阅返回 404**：`token` 不对（或刚被重置过），回面板重新复制链接。
 
@@ -113,6 +120,7 @@
 | --- | --- | --- | --- |
 | `ADMIN` | ✅ **必填**（机密 / Secret） | — | 管理员密码，一切鉴权的根基。没配时所有 `/api/*` 返回 `503 未配置 ADMIN`。请用强密码，**不要**写进 `wrangler.toml` |
 | `KV` | ✅ **必需**（KV 绑定） | — | KV 命名空间，**变量名必须叫 `KV`**。存凭证与订阅 token。没绑时 `/api/*` 返回 `500 未绑定 KV 命名空间`，`/sub` 直接 404 |
+| `ASSETS` | ✅ **必需**（Static Assets 绑定） | — | 管理页静态资源，**变量名必须叫 `ASSETS`**，由 `wrangler.toml` 的 `[assets]` 配置随 Worker 一起部署 |
 
 ---
 
@@ -126,11 +134,11 @@
 ```
 _worker.js         后端唯一入口（Worker 与 Pages 高级模式共用），含 mihomo 订阅模板
 wrangler.toml      Workers 部署配置（KV 绑定 + 默认环境变量）
-admin/login.html   登录页（反代自 ADMIN_RAW_BASE，拉不到时回退内置精简版）
-admin/index.html   管理面板
-admin/app.css      面板与登录页共用样式
-admin/app.js       面板逻辑（原生 JS）
-admin/qr.js        订阅链接二维码生成
+public/admin/login.html   登录页（随部署包发布，失败时回退内置精简版）
+public/admin/index.html   管理面板
+public/admin/app.css      面板与登录页共用样式
+public/admin/app.js       面板逻辑（原生 JS）
+public/admin/qr.js        订阅链接二维码生成
 .dev.vars.example  机密模板：一键部署时用于提示填 ADMIN，本地 wrangler dev 打底
 README.md          本文档
 ```
@@ -155,15 +163,8 @@ WARP 系合计 **98 个节点**。缺省端口：AmneziaWG `2408`、MASQUE `443`
 所以一份完整 YAML 订阅的 `proxies` 通常是 **98 个 WARP 节点 + 最多 24 个落地节点 = 最多 122 个节点**；
 拉不到 VPN Gate 时就是 98 个节点（与是否带落地节点无关，WARP 节点数不变）。
 
-端点也可以在线更新：**每次生成订阅**（YAML 与小火箭两条分支都会）实时 `fetch` 一次上游 `ips.json`
-（`${ADMIN_RAW_BASE}/ips.json`，默认 `https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin/ips.json`，
-透传访问者请求的 `User-Agent`（请求未带 UA 时不主动设置），**3 秒超时**）。该文件与 `_worker.js` 内置的 `CFG.endpoints` 同结构：
-`{"AmneziaWG":{"ips":[...],"ports":[...]},"MASQUE":{"ips":[...],"ports":[...]}}`。
-合法协议的配置块按 key 覆盖内置同名项（只改 `MASQUE` 就只影响 H2 / H3，`AmneziaWG` 继续用内置值），
-拉取失败（网络异常 / 超时 / 非 2xx / 非 JSON / 结构非法）或某个 key 非法时一律回退内置 `CFG.endpoints`，
-**不会导致订阅失败**（和 VPN Gate 一样，不是生成订阅的前置条件）；并发请求各自解析，不修改全局内置配置。
-所以节点数会随上游 `ips.json` 变化，默认配置仍是上面的 **98 个节点**
-（`AmneziaWG: 42` / `MASQUE_H2: 28` / `MASQUE_H3: 28`），当前生效的数量可直接看公开 JSON 统计接口 `GET /stats`。
+端点在加固版中固定内置于 `CFG.endpoints`，生成订阅时不拉取远程 `ips.json`，节点数固定为
+**98 个**（`AmneziaWG: 42` / `MASQUE_H2: 28` / `MASQUE_H3: 28`）。修改端点必须改代码、审查并重新部署。
 
 `ips` 的每个条目既可以是普通 IP（如 `162.159.198.1`，原样使用），也可以是 IPv4 CIDR（如
 `162.159.192.0/24`）：CIDR 条目在**每次请求 `/sub` 时**于该网段内随机取 1 个主机地址（prefix ≤ 30
@@ -178,7 +179,7 @@ WARP 系合计 **98 个节点**。缺省端口：AmneziaWG `2408`、MASQUE `443`
 （IP 外层、端口内层）；端口部分非法的条目（如 `host:abc`、`host:70000`、`host:`）按「没有显式端口」
 处理，照旧与 `ports` 展开。CIDR 条目也可以带端口（如 `162.159.192.0/24:4500`）：随机取到的 IP +
 固定 4500，同样只算 1 个节点。这条规则对 YAML 订阅、小火箭订阅、`/stats` 统计**完全一致**
-（`expandEndpoints` 与 `统计节点数` 共用同一套判定）：例如上游 `ips.json` 在 AmneziaWG 的 14 个 CIDR
+（`expandEndpoints` 与 `统计节点数` 共用同一套判定）：例如在 AmneziaWG 的 14 个 CIDR
 之后再加一个带端口的域名条目、在 MASQUE 的 4 个 IP 之后再加一个 `211.47.66.131:50044`，
 节点数就是 `AmneziaWG: 14×3+1 = 43`、`MASQUE_H2: 4×7+1 = 29`、`MASQUE_H3: 29`、`total: 101`
 （内置默认配置不含带端口条目，仍是 98 个节点）。
@@ -265,9 +266,9 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 | POST | `/api/reg` | 是 | 注册凭证（`stage`: `wg` / `masque` / `all`） |
 | GET | `/api/keys` | 是 | 导出完整凭证（**唯一含私钥的接口**） |
 | GET | `/sub?token=...` | token | 订阅配置；token 缺失/错误一律 404，不返回任何提示。按请求 UA 分流：UA 小写包含 `shadowrocket` 返回小火箭订阅（`wg://` / `masque://` 链接的 Base64 列表，`text/plain`），其余 UA 返回 mihomo YAML |
-| GET | `/stats` | 否 | 公开统计（免鉴权、不读 KV）：实时拉取 `ips.json`（透传访问者请求的 `User-Agent`，请求未带 UA 时不主动设置）后返回 JSON，示例 `{"ok":true,"AmneziaWG":42,"MASQUE_H2":28,"MASQUE_H3":28,"total":98}` —— `AmneziaWG` / `MASQUE_H2` / `MASQUE_H3` 为各协议节点数（字段名即协议原名），`total` 为合计（`application/json; charset=utf-8`、`Cache-Control: no-store`）；`/api/stats` 为同义别名，只接受 GET / HEAD（HEAD 同头无正文），其它方法 405 |
+| GET | `/stats` | 否 | 公开统计（免鉴权、不读 KV）：按部署包内固定端点配置返回 JSON，示例 `{"ok":true,"AmneziaWG":42,"MASQUE_H2":28,"MASQUE_H3":28,"total":98}` —— `AmneziaWG` / `MASQUE_H2` / `MASQUE_H3` 为各协议节点数（字段名即协议原名），`total` 为合计（`application/json; charset=utf-8`、`Cache-Control: no-store`）；`/api/stats` 为同义别名，只接受 GET / HEAD（HEAD 同头无正文），其它方法 405 |
 | GET | `/admin` | 是 | 301 → `/admin/` |
-| GET | `/admin/*` | 是 | 反代 `ADMIN_RAW_BASE` 的静态资源（缓存 300s） |
+| GET | `/admin/*` | 是 | 鉴权后返回部署包内的静态资源（private 缓存 300s） |
 
 除 `/api/keys` 外，任何响应体都不会出现 `privateKey` 或设备 `token`，`deviceId` 一律脱敏成「前 8 位 + `...`」。
 
@@ -319,7 +320,7 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
 1. **注册依赖上游注册服务的可用性**。上游偶发不可用或被 Cloudflare 限流（`error code: 1015`）；
    代码会在多个入口间随机切换并在入口内降级版本，但仍需要接受偶发失败并重试。
 2. **私钥保存在 KV 里**。`GET /api/keys` 会明文返回私钥，仅限管理员自用导出；请确保 `ADMIN` 足够强，并只在可信网络下调用。
-3. **管理页静态资源依赖 `ADMIN_RAW_BASE`**。仓库未公开或 raw 不可达时，只有内置的精简登录页可用，完整面板加载不出来
+3. **管理页静态资源依赖 `ASSETS` 绑定**。未正确部署静态资源时，只有内置的精简登录页可用，完整面板加载不出来
    （登录仍可用，接口可用 curl 调）。
 4. **订阅 token 没有过期时间**，只随「重置链接」变化；泄露后请立即重置。
 5. **VPN Gate 落地节点是公共中继，不保证可用**。中继由志愿者提供、列表几小时换一批，节点可能随时下线、
